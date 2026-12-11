@@ -1,0 +1,21 @@
+[mn-cfg] role=coord gpus=0,1,2,3 devs=0,1,0,0 islocal=1,1,0,0 mode=2 kv=delta reqs=32 steps=64 layers=28 sel=64 hot=128 prefix=grp4/stp8 cap=perreq trace=synthetic len=equal steal-batch=4 lcost=0MB slow=none spd=0 mig-bw=16.6 cost-scale=3.00 margin=2.0 lbw=0.0 scope=hot tax=full rtax=0 lense=oracle missest=oracle mprior=0.00 mvcc=0 lock=narrow pipe=1 hier=1 ctrl=0(blow=1.0 bhigh=2.5 per=75ms r=256..4096 probe=16) miglink=1(p2=39981)
+[mn-route] route=home w0=1.000 w1=1.000 w2=1.000 w3=1.000 slo_x=2.00 s0=wll pick=tail tax=1 refill=direct gemm=0(K=4096)
+[mn-drain] 已关闭均衡窃取。清场是这次运行里唯一的迁移。
+[mn-drain-cfg] arm=select gpu=0 at=32 bw=0.00 deadline=0 cross=1
+[node-link] 监听 :39980 等待对端连接…
+[node-link] 对端已接入
+[node-link] 监听 :39981 等待对端连接…
+[node-link] 对端已接入
+[mn-drain] arm=4 gpu=0 dest=3 cross=1 moved=8 bytes=31.61MB excl=0 shared=4046 dead=0 vacant=128.9ms
+
+[mn-STUCK] g=0 completed=16/32 arrived=32 | 各卡 local_q: 0:0 1:0 2:0 3:16
+  in_tick: 0:0 1:0 2:0 3:1
+  未完成请求(r:step/len@card): r0:49/64@3(busy=8) r1:48/64@3(busy=8) r2:47/64@3(busy=8) r3:47/64@3(busy=8) r12:48/64@3(busy=8) r13:47/64@3(busy=8) r14:47/64@3(busy=8) r15:46/64@3(busy=8) r16:42/64@3(busy=8) r17:42/64@3(busy=8) r18:41/64@3(busy=8) r19:41/64@3(busy=8) r28:41/64@3(busy=8) r29:41/64@3(busy=8) r30:40/64@3(busy=8) r31:40/64@3(busy=8)
+  队列实际内容(r:step/len,busy,tickRes): q3:r12=48/64 busy=8 inTickRes=1 q3:r13=47/64 busy=8 inTickRes=1 q3:r14=47/64 busy=8 inTickRes=1 q3:r15=46/64 busy=8 inTickRes=1 q3:r28=41/64 busy=8 inTickRes=1 q3:r29=41/64 busy=8 inTickRes=1 q3:r30=40/64 busy=8 inTickRes=1 q3:r31=40/64 busy=8 inTickRes=1 q3:r0=49/64 busy=8 inTickRes=1 q3:r1=48/64 busy=8 inTickRes=1 q3:r2=47/64 busy=8 inTickRes=1 q3:r3=47/64 busy=8 inTickRes=1 q3:r16=42/64 busy=8 inTickRes=1 q3:r17=42/64 busy=8 inTickRes=1 q3:r18=41/64 busy=8 inTickRes=1 q3:r19=41/64 busy=8 inTickRes=1
+  ferry-C       makespan= 10412.05ms steps/s=    3.1 p50= 17.615 p99=  70.037 steals=    0(ref=   0) migr=    31.6MB(  8 reqs) refill= 1240560 seg  9691.88MB imb=0.707
+  => [mn-tpot] p50=147.708ms p99=164.712ms max=164.712ms | SLO(≤295.416ms) 达标=1.000 route=home
+  => [mn-net] ctrl=2429.65MB mig=31.61MB refill=2387.09MB home=0.00MB (mig_msgs=1 refill_reqs=0) | mvcc: inflight=0 stepsAhead=0 | all_local=0 lock=narrow mvcc=0
+  => [mn-link] ctrl_tx=2398.0MB ctrl_rx=0.0MB | mig_tx=31.6MB mig_rx=0.0MB | xfers=1(pipe=0 defer=0) 平均1.0 chunk/批
+  => [mn-migseg] n=1 31.6MB | gather=1.59ms(2%) build=28.19ms(32%) send=23.27ms(26%) wait=35.24ms(40%) | 每chunk 88.29ms(31.61MB) 吞吐(除wait)=0.58 GB/s 吞吐(含wait)=0.35 GB/s
+  => [mn-rx] frames=145(ack=1) busy=35ms/10412ms(0%) | rx=0MB 其中 refill=0MB(0%)
+  => [mn-drain] arm=select gpu=0 dest=3 cross=1 trigger=31.1ms vacant=128.9ms moved_tail=10376.8ms dest_tail=10380.6ms bytes=31.61MB moved=8 ship=8 drop=0 excl=0 shared=4046 dead=0 bw=0.00 deadline=unset

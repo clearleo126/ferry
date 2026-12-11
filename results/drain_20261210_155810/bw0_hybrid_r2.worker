@@ -1,0 +1,9 @@
+[mn-cfg] role=worker gpus=0,1,2,3 devs=0,0,2,3 islocal=0,0,1,1 mode=2 kv=delta reqs=32 steps=64 layers=28 sel=64 hot=128 prefix=grp4/stp8 cap=perreq trace=synthetic len=equal steal-batch=4 lcost=0MB slow=none spd=0 mig-bw=16.6 cost-scale=3.00 margin=2.0 lbw=0.0 scope=hot tax=full rtax=0 lense=oracle missest=oracle mprior=0.00 mvcc=0 lock=narrow pipe=1 hier=1 ctrl=0(blow=1.0 bhigh=2.5 per=75ms r=256..4096 probe=16) miglink=1(p2=39959)
+[mn-route] route=home w0=1.000 w1=1.000 w2=1.000 w3=1.000 slo_x=2.00 s0=wll pick=tail tax=1 refill=direct gemm=0(K=4096)
+[mn] 连接 127.0.0.1:39958 第 1 次失败（NodeLink: connect(SO_ERROR): Connection refused），重试…
+[node-link] 已连接 127.0.0.1:39958
+[node-link] 已连接 127.0.0.1:39959
+[mn] worker 收到 shutdown
+[mn-worker] rx frames=138 bytes=2548MB busy=2620ms | tick=2548MB scatter=0MB
+[mn-queued] tick n=137 qwait=0.02ms/次 proc=54.22ms/次 | mig qwait=0.00ms/次 | kScatter(落地) n=0 proc=0.00ms/次 | kGather(取数) n=0 proc=0.00ms/次 | scatter_local: enq=0.00ms sync=0.00ms(每次 kScatter)
+[mn] worker 退出

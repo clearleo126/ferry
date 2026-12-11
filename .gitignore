@@ -14,3 +14,6 @@ results/realtrace_*/*.trace
 .hf_home/
 .venv/
 __pycache__/
+
+# 第三方论文 PDF（版权原因不入库）
+Exploring_the_Feasibility*.pdf

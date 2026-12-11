@@ -146,13 +146,15 @@ target_link_libraries(run_multigpu PRIVATE ferry_workloads ferry_comm ferry_runt
 add_executable(run_wla_multigpu
   src/benches/run_wla_multigpu.cu
 )
-target_link_libraries(run_wla_multigpu PRIVATE ferry_workloads ferry_comm ferry_runtime ferry_config ferry_common)
+# CUDA::cublas：--gemm 用真 GEMM 替换 wla_attn_kernel + wla_tick_cost_kernel
+# （结构假：真实 decode 的权重读发生在 GEMM 内部、与 MAC 重叠，而非独立 kernel）
+target_link_libraries(run_wla_multigpu PRIVATE ferry_workloads ferry_comm ferry_runtime ferry_config ferry_common CUDA::cublas)
 
 # run_wla_multinode: Workload A 真多节点执行器（两进程 + 真 socket 数据面）
 add_executable(run_wla_multinode
   src/benches/run_wla_multinode.cu
 )
-target_link_libraries(run_wla_multinode PRIVATE ferry_workloads ferry_comm ferry_link ferry_runtime ferry_config ferry_common)
+target_link_libraries(run_wla_multinode PRIVATE ferry_workloads ferry_comm ferry_link ferry_runtime ferry_config ferry_common CUDA::cublas)
 
 # wla_counterfact: 离线字节反事实分析（读取 FERRY_WLA_SNAPSHOT 产生的快照）
 add_executable(wla_counterfact

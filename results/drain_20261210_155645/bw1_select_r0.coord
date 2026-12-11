@@ -1,0 +1,16 @@
+[mn-cfg] role=coord gpus=0,1,2,3 devs=0,1,0,0 islocal=1,1,0,0 mode=2 kv=delta reqs=16 steps=16 layers=4 sel=8 hot=16 prefix=grp4/stp4 cap=perreq trace=synthetic len=equal steal-batch=4 lcost=0MB slow=none spd=0 mig-bw=16.6 cost-scale=3.00 margin=2.0 lbw=0.0 scope=hot tax=full rtax=0 lense=oracle missest=oracle mprior=0.00 mvcc=0 lock=narrow pipe=1 hier=1 ctrl=0(blow=1.0 bhigh=2.5 per=75ms r=256..4096 probe=16) miglink=1(p2=39944)
+[mn-route] route=home w0=1.000 w1=1.000 w2=1.000 w3=1.000 slo_x=2.00 s0=wll pick=tail tax=1 refill=direct gemm=0(K=4096)
+[mn-drain] 已关闭均衡窃取。清场是这次运行里唯一的迁移。
+[mn-drain-cfg] arm=select gpu=0 at=16 bw=1.00 deadline=0 cross=1
+[node-link] 监听 :39943 等待对端连接…
+[node-link] 对端已接入
+[node-link] 监听 :39944 等待对端连接…
+[node-link] 对端已接入
+[mn-drain] arm=4 gpu=0 dest=2 cross=1 moved=4 bytes=0.36MB excl=25 shared=21 dead=18 vacant=1.4ms
+  ferry-C       makespan=    27.73ms steps/s=  577.0 p50=  0.323 p99=   0.901 steals=    0(ref=   0) migr=     0.4MB(  4 reqs) refill=    4218 seg    32.95MB imb=0.707
+  => [mn-tpot] p50=1.423ms p99=1.655ms max=1.655ms | SLO(≤2.845ms) 达标=1.000 route=home
+  => [mn-net] ctrl=7.97MB mig=0.36MB refill=7.56MB home=0.00MB (mig_msgs=1 refill_reqs=0) | mvcc: inflight=0 stepsAhead=0 | all_local=0 lock=narrow mvcc=0
+  => [mn-link] ctrl_tx=7.6MB ctrl_rx=0.0MB | mig_tx=0.4MB mig_rx=0.0MB | xfers=1(pipe=0 defer=0) 平均1.0 chunk/批
+  => [mn-migseg] n=1 0.4MB | gather=0.06ms(4%) build=0.24ms(19%) send=0.27ms(22%) wait=0.69ms(55%) | 每chunk 1.25ms(0.36MB) 吞吐(除wait)=0.62 GB/s 吞吐(含wait)=0.28 GB/s
+  => [mn-rx] frames=33(ack=1) busy=0ms/28ms(0%) | rx=0MB 其中 refill=0MB(0%)
+  => [mn-drain] arm=select gpu=0 dest=2 cross=1 trigger=1.1ms vacant=1.4ms moved_tail=24.5ms dest_tail=-1.0ms bytes=0.36MB moved=4 ship=4 drop=0 excl=25 shared=21 dead=18 bw=1.00 deadline=unset

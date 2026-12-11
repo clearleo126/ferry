@@ -83,10 +83,13 @@
 #include <unordered_set>
 #include <vector>
 
+#include <cublas_v2.h>
+
 #include "comm/host_staged_channel.cuh"
 #include "common/cuda_check.cuh"
 #include "common/timer.cuh"
 #include "runtime/adaptive_batch.cuh"
+#include "runtime/gemm_step.cuh"
 #include "workloads/missstream.cuh"
 #include "workloads/miss_trace.cuh"
 
@@ -221,6 +224,18 @@ inline unsigned long long kv_hash_bytes(const char* p, int words_per_slot) {
 // RoundRobin = 轮转（RR 基线的唯一差异项）
 enum class WlaDispatch { Affinity = 0, RoundRobin = 1 };
 
+// v38（自组织临界筛查）：单次迁移事件记录。仅 FERRY_WLA_STEALLOG=<dir> 时
+// 采集（默认关 ⇒ 无锁、无分配、历史路径逐位不变）。
+struct WlaStealEvent {
+  double t_ms = 0.0;      // steady_clock 绝对毫秒（同进程内可比）
+  int g = 0;              // thief
+  int v = 0;              // victim
+  int n = 0;              // 本批迁移请求数（= 雪崩规模）
+  size_t bytes = 0;       // 本批迁移字节
+  int xnode = 0;          // 是否跨节点（1=是）
+  size_t home_mb = 0;     // v31.2 home 额外字节（MB）
+};
+
 struct WlaMultiStats {
   double makespan_ms = 0.0;
   double p50_step_ms = 0.0, p99_step_ms = 0.0;
@@ -230,6 +245,9 @@ struct WlaMultiStats {
   uint64_t migrated_reqs = 0;      // 被迁移请求数
   uint64_t refill_events = 0;      // H2D 回填段数（B >> C）
   size_t refill_bytes = 0;         // H2D miss 字节
+  // §66 回填成本拆解：把「每笔固定开销」与「每字节传输」分开
+  uint64_t refill_submits = 0;     // ch->submit 调用次数（真 H2D 拷贝笔数）
+  double refill_wait_ms = 0.0;     // 回填段（miss_list 构建→wait_last_arrival）累计墙钟
   double imbalance = 0.0;          // 各卡完成请求数变异系数
   double hit_rate = 0.0;
   uint64_t steal_refused = 0;      // E 遥测：因"剩余工作 < 迁移成本"拒绝的窃取
@@ -285,6 +303,8 @@ struct WlaMultiStats {
   double steal_ms = 0.0;
   // 分段：{lock, lease, tick, crit, gather, xfer, scatter, net}
   std::array<double, 8> steal_seg{};
+  // v38：逐事件迁移日志（仅 FERRY_WLA_STEALLOG 开启时非空）
+  std::vector<WlaStealEvent> steal_events;
 };
 
 // E（mode 3）成本感知窃取策略：与 C 的唯一差异 = 窃取决策。
@@ -519,11 +539,26 @@ class WlaMultiGpuCtx {
                  const std::vector<int>& vchan_nodes = std::vector<int>(),
                  double layer_cost_mb = 0.0,
                  const std::vector<double>& slow_mult = std::vector<double>(),
-                 double slow_at_ms = 0.0)
+                 double slow_at_ms = 0.0,
+                 const std::vector<double>& refill_bw = std::vector<double>(),
+                 const std::vector<double>& hot_scale = std::vector<double>(),
+                 bool gemm = false, int gemm_k = 4096)
       : devs_(devices), n_(devices.size()), sp_(sp), kvmode_(kvmode),
         vchan_bw_gbs_(vchan_bw_gbs), vchan_t0_ms_(vchan_t0_ms),
         layer_cost_bytes_((size_t)(layer_cost_mb * 1048576.0)),
-        slow_at_ms_(slow_at_ms) {
+        slow_at_ms_(slow_at_ms), gemm_on_(gemm), gemm_k_(gemm_k) {
+    // 慢链（--slow-link "g:gbs"）：把该卡的 host-staged 回填按 gbs 限速。
+    // 物理含义 = PCIe 代际/通道差（3.0 x16 ≈ 4.0 的一半）。0/缺省 = 不限速。
+    refill_bw_.assign(n_, 0.0);
+    for (int g = 0; g < n_ && g < (int)refill_bw.size(); ++g)
+      refill_bw_[g] = refill_bw[g] > 0.0 ? refill_bw[g] : 0.0;
+    // 容量异构（--hot-scale "g:x"，§63）：把第 g 卡的 KV 热集容量乘 x（<1 =
+    // 容量更小 ⇒ 该卡命中率更低 ⇒ 回填更多 ⇒ 该卡变慢）。物理原型 = 混代际
+    // SKU（同池 A100 40G/80G）或 MIG 实例切小。缺省 1.0 = 不缩放（历史逐位不变）。
+    // 与 --slow-gpu（算力/HBM 读）正交：这条走"容量→命中率→回填"通道。
+    hot_scale_.assign(n_, 1.0);
+    for (int g = 0; g < n_ && g < (int)hot_scale.size(); ++g)
+      hot_scale_[g] = hot_scale[g] > 0.0 ? hot_scale[g] : 1.0;
     // v31：卡变慢场景（干扰/降频/共租户/撤离预备）。slow_mult[g] = 该卡计算
     // 成本的倍数（1.0 = 不变），从 slow_at_ms 起生效 —— 模拟"准入时卡是快的，
     // 后来变慢"。这类事件准入侧路由无法预见、也无法修正已在 decode 的请求。
@@ -608,6 +643,21 @@ class WlaMultiGpuCtx {
         CUDA_CHECK(cudaMemset(d_cost_[g], 0x5a, layer_cost_bytes_));
       }
       CUDA_CHECK(cudaMalloc(&d_cost_sink_, sizeof(float)));
+    }
+    // --gemm（§70）：用真 cuBLAS GEMM 取代 "FMA 假算 + 独立权重读"。
+    //   真实 decode 的权重 HBM 读发生在 GEMM 内部、与 MAC 重叠（roofline
+    //   max(t_compute, t_bw)），而旧实现把两者拆成**串行相加**的两个 kernel ⇒
+    //   结构性偏差。见 runtime/gemm_step.cuh。
+    if (gemm_on_) {
+      gemm_.resize((size_t)n_);
+      for (int g = 0; g < n_; ++g) {
+        CUDA_CHECK(cudaSetDevice(devs_[g]));
+        if (!gemm_[(size_t)g].init(devs_[g], layer_cost_bytes_, gemm_k_,
+                                   sp.num_requests, d_cost_[g], "sp")) {
+          gemm_on_ = false;
+          break;
+        }
+      }
     }
     // host pinned KV slab（tile 填充合法 half 载荷）
     slab_bytes_ = (size_t)R_ * sp.num_layers * max_blocks_ * c4_;
@@ -728,6 +778,8 @@ class WlaMultiGpuCtx {
       }
     }
     cudaFreeHost(h_slab_);
+    // --gemm：cuBLAS 句柄与 X/Y 缓冲（与 kvmode 无关，独立释放）
+    for (auto& gs : gemm_) gs.destroy();
     if (kvmode_ == WlaKvMode::Delta) {
       for (int g = 0; g < n_; ++g) {
         CUDA_CHECK(cudaSetDevice(devs_[g]));
@@ -1663,6 +1715,19 @@ class WlaMultiGpuCtx {
     migrated_reqs_.fetch_add(moved.size());
     migrated_bytes_.fetch_add(moved_bytes);
     steals_.fetch_add(1);
+    // v38：逐事件记录（默认关）。放在计价之后，避免影响任何既有计时。
+    if (steal_log_on_) {
+      WlaStealEvent ev;
+      ev.t_ms = std::chrono::duration<double, std::milli>(
+                    std::chrono::steady_clock::now().time_since_epoch()).count();
+      ev.g = g; ev.v = v;
+      ev.n = (int)moved.size();
+      ev.bytes = moved_bytes;
+      ev.xnode = (multi_node() && !same_node(v, g)) ? 1 : 0;
+      ev.home_mb = (size_t)(home_charge / 1048576.0);
+      std::lock_guard<std::mutex> lk(steal_log_mu_);
+      steal_log_.push_back(ev);
+    }
     // v35：实际传输是**去重后**的字节，通常小于逐请求 live 之和（组内共享块
     // 只搬一次）⇒ 把预扣的估计与实际之差退还，避免预算被系统性高估 2×。
     if (pol.mig_rate_mbps > 0.0)
@@ -1723,6 +1788,13 @@ class WlaMultiGpuCtx {
   uint64_t steals() const { return steals_.load(); }
   uint64_t migrated_reqs() const { return migrated_reqs_.load(); }
   size_t migrated_bytes() const { return migrated_bytes_.load(); }
+  // v38：逐事件日志开关与导出
+  void set_steal_log(bool on) { steal_log_on_ = on; }
+  bool steal_log_on() const { return steal_log_on_; }
+  std::vector<WlaStealEvent> steal_events() const {
+    std::lock_guard<std::mutex> lk(const_cast<std::mutex&>(steal_log_mu_));
+    return steal_log_;
+  }
   uint64_t steal_refused() const { return steal_refused_.load(); }
   uint64_t steal_attempts() const { return steal_attempts_.load(); }
   // 控制面遥测（v30）：前置拒绝次数 / 前置判定次数 / 前置耗时 / 实路径耗时
@@ -2056,10 +2128,31 @@ class WlaMultiGpuCtx {
       if (m != 1.0) return true;
     return false;
   }
+  // 慢链（--slow-link "g:gbs"）：把该卡的回填按 B 限速。同步回填后补一段 sleep，
+  // 使该卡回填有效带宽 ≈ refill_bw_[g]（相对本机实测 H2D 上限 23.4 GB/s 折算）。
+  void throttle_refill(int g, size_t bytes) {
+    if (g < 0 || g >= (int)refill_bw_.size()) return;
+    const double bw = refill_bw_[g];
+    if (bw <= 0.0 || bytes == 0) return;
+    const double extra_ms =
+        (double)bytes * 1e3 * (1.0 / (bw * 1e9) - 1.0 / (23.4e9));
+    if (extra_ms <= 0.0) return;
+    std::this_thread::sleep_for(
+        std::chrono::microseconds((long)(extra_ms * 1000.0)));
+  }
   bool layer_cost_on() const { return layer_cost_bytes_ > 0; }
   char* cost_buf(int g) { return d_cost_[g]; }
   size_t cost_bytes() const { return layer_cost_bytes_; }
   float* cost_sink() { return d_cost_sink_; }
+  // --gemm（§70）：用真 cuBLAS GEMM 承担"一层的权重读 + 计算"，取代旧口径
+  // 里"FMA 假算 kernel + 独立权重读 kernel"的串行相加（见 runtime/gemm_step.cuh）。
+  // 每层发 rep 次（rep 来自 --slow-gpu）：本口径下"慢"= 整卡每层多算 rep 遍。
+  bool gemm_on() const { return gemm_on_; }
+  int gemm_k() const { return gemm_k_; }
+  int run_layer_gemms(int g, cudaStream_t cs, int batch, int rep) {
+    if (!gemm_on_ || g < 0 || g >= (int)gemm_.size()) return 0;
+    return gemm_[(size_t)g].run(cs, batch, rep);
+  }
   double vchan_wait_ms() const { return vchan_wait_ms_.load(); }
   uint64_t home_bytes() const { return home_bytes_.load(); }
   uint64_t home_reqs() const { return home_reqs_.load(); }
@@ -2081,7 +2174,12 @@ class WlaMultiGpuCtx {
         d, std::memory_order_relaxed);
   }
   int kv_cap(int g, int q) const {
-    return wla_group_cap(sp_, sp_.cap_mode == 1 ? grp_members(g, q) : 1);
+    int cap = wla_group_cap(sp_, sp_.cap_mode == 1 ? grp_members(g, q) : 1);
+    // 容量异构（§63）：仅缩放 LRU 容量目标；物理槽位/寻址不受影响（缓冲仍按
+    // hot_blocks 分配），故容量 < hot_blocks 时块会更早被逐出 → 命中率下降。
+    if (g >= 0 && g < (int)hot_scale_.size() && hot_scale_[g] != 1.0)
+      cap = std::max(1, (int)std::llround((double)cap * hot_scale_[g]));
+    return cap;
   }
   // ---- 按请求归属 carry 的逐块掩码（v29 §22.6）----
   // 归属 = "本卡该组还有哪些常驻成员触碰过这个块"。在线可观测，无需前瞻：
@@ -2506,6 +2604,10 @@ class WlaMultiGpuCtx {
   std::atomic<size_t> completed_{0};
   std::atomic<uint64_t> steals_{0}, migrated_reqs_{0};
   std::atomic<size_t> migrated_bytes_{0};
+  // v38：逐事件迁移日志（默认关；FERRY_WLA_STEALLOG 打开才写）
+  bool steal_log_on_ = false;
+  std::mutex steal_log_mu_;
+  std::vector<WlaStealEvent> steal_log_;
   std::atomic<double> step_ms_ema_{2.0};   // E 决策输入④：每请求步成本 EMA
   std::unique_ptr<std::atomic<double>[]> step_ema_g_;  // v31：每卡一份
   bool speed_aware_ = false;  // v31：容量加权窃取（默认关 = 等权，旧语义）
@@ -2565,9 +2667,15 @@ class WlaMultiGpuCtx {
   std::vector<char*> d_cost_;   // 每卡计算成本 buffer（layer_cost_bytes_）
   float* d_cost_sink_ = nullptr;
   size_t layer_cost_bytes_ = 0;
+  // --gemm（§70）：真 cuBLAS GEMM 口径。默认关 ⇒ 历史行为逐位不变。
+  bool gemm_on_ = false;
+  int gemm_k_ = 4096;   // 每层 K（Llama-3.1-8B hidden=4096）
+  std::vector<GemmStep> gemm_;  // 每卡一个（权重 buffer 是设备私有的）
   std::atomic<uint64_t> home_bytes_{0};  // 累计：home 搬运字节
   std::atomic<uint64_t> home_reqs_{0};   // 累计：搬 home 的请求数
   std::vector<double> slow_mult_;  // 每卡计算成本倍数（v31）
+  std::vector<double> refill_bw_;  // 每卡回填带宽上限 GB/s（慢链，--slow-link）
+  std::vector<double> hot_scale_;  // 每卡 KV 热集容量倍数（容量异构，--hot-scale §63）
   double slow_at_ms_ = 0.0;        // 从该时刻起生效
   std::vector<int> node_of_;    // GPU -> 节点 id（v30.1 拓扑）
   std::vector<int> home_node_;  // 请求 -> KV home 节点（分发时定）
@@ -2649,7 +2757,12 @@ inline WlaMultiStats run_wla_multigpu(const std::vector<int>& devices,
                                       double layer_cost_mb = 0.0,
                                       const std::vector<double>& slow_mult =
                                           std::vector<double>(),
-                                      double slow_at_ms = 0.0) {
+                                      double slow_at_ms = 0.0,
+                                      const std::vector<double>& refill_bw =
+                                          std::vector<double>(),
+                                      const std::vector<double>& hot_scale =
+                                          std::vector<double>(),
+                                      bool gemm = false, int gemm_k = 4096) {
   WlaStealPolicy spol = spol_in;
   spol.cost_filter = (mode == 3);  // E 开关；A/B/C/D1/D2/RR 恒 false（语义不变）
   // LLX/RR/D1/D2 归一：执行引擎一律 = C（mengine=2 控制流），差异仅在
@@ -2693,7 +2806,7 @@ inline WlaMultiStats run_wla_multigpu(const std::vector<int>& devices,
   }
   WlaMultiGpuCtx ctx(devices, sp, skew, arrival, gap_ms, kvmode, vchan_bw_gbs,
                      vchan_t0_ms, vchan_nodes, layer_cost_mb, slow_mult,
-                     slow_at_ms);
+                     slow_at_ms, refill_bw, hot_scale, gemm, gemm_k);
   ctx.snap_init(mode);
   // v30 L2：迁移搬出执行线程（--steal-thread 1）。仅在真正会做拉式窃取的
   // 模式下启用信箱；A/LLX/RR 不使用。
@@ -2701,6 +2814,8 @@ inline WlaMultiStats run_wla_multigpu(const std::vector<int>& devices,
   ctx.enable_speed_aware(spol.speed_aware);
   ctx.set_mvcc(spol.mvcc);  // v34：乐观快照握手
   ctx.set_mig_rate(spol.mig_rate_mbps);  // v35：迁移准入令牌桶（0 = 关）
+  // v38：逐事件迁移日志（默认关；FERRY_WLA_STEALLOG=<dir> 时采集）
+  ctx.set_steal_log(std::getenv("FERRY_WLA_STEALLOG") != nullptr);
 
   const int n = devices.size();
   WlaMultiStats st;
@@ -2764,6 +2879,8 @@ inline WlaMultiStats run_wla_multigpu(const std::vector<int>& devices,
 
   std::atomic<uint64_t> refill_events{0};
   std::atomic<size_t> refill_bytes{0};
+  std::atomic<uint64_t> refill_submits{0};  // §66：真 H2D 拷贝笔数
+  std::atomic<uint64_t> refill_wait_us{0};  // §66：回填段墙钟（µs）
   std::vector<std::vector<double>> step_durs(n);
 
   std::vector<std::thread> execs;
@@ -2798,6 +2915,9 @@ inline WlaMultiStats run_wla_multigpu(const std::vector<int>& devices,
       const size_t c4 = ctx.c4();
 
       double tick_slow = 1.0;  // 本 tick 的卡级慢速倍数（v31）
+      // --gemm 下"慢"全部由 GEMM rep 承担（见 tick 尾部），attn 不再乘 tick_slow
+      // ——否则同一份降速被计两次，s 会虚高。非 gemm 口径恒等于 tick_slow。
+      double attn_slow = 1.0;
       auto attn_layer = [&](int r, int l) {
         // C2：attn 源读组段（数据在组偏移）；out 为 scratch，同组偏移
         const int q = wla_grp(sp, r);
@@ -2807,7 +2927,7 @@ inline WlaMultiStats run_wla_multigpu(const std::vector<int>& devices,
             ctx.out(g) + (size_t)(q * L + l) * sp.hot_blocks * c4);
         const uint64_t ne = (size_t)sp.hot_blocks * c4 / sizeof(__half);
         const int iters =
-            (int)llround((double)attn_iters * tick_slow);
+            (int)llround((double)attn_iters * attn_slow);
         wla_attn_kernel<<<(int)((ne + 255) / 256), 256, 0, cs>>>(src, out, ne,
                                                                  iters);
         CUDA_CHECK_LAST();
@@ -2845,6 +2965,7 @@ inline WlaMultiStats run_wla_multigpu(const std::vector<int>& devices,
               refill_events.fetch_add(1);
               refill_bytes.fetch_add(c4);
               ctx.refill_g_add(g, c4);
+              ctx.throttle_refill(g, c4);  // 慢链：按 PCIe 带宽限速
             }
             attn_layer(r, l);
           }
@@ -2863,6 +2984,7 @@ inline WlaMultiStats run_wla_multigpu(const std::vector<int>& devices,
               ch->submit(ctx.slab() + wla_slab_off(sp, r, l, e.block_id), c4,
                          ctx.cache(g) + slot_off(r, l, e.block_id));
               ch->sync();
+              ctx.throttle_refill(g, c4);  // 慢链：按 PCIe 带宽限速
               refill_events.fetch_add(1);
               refill_bytes.fetch_add(c4);
               ctx.refill_g_add(g, c4);
@@ -2899,6 +3021,21 @@ inline WlaMultiStats run_wla_multigpu(const std::vector<int>& devices,
                           }),
               miss_list.end());
           size_t i0 = 0;
+          const double trf0 = ht.toc_ms();  // §66：回填段计时起点
+          uint64_t subn = 0;                // §66：本步真 H2D 提交笔数
+          // §67 代理：FERRY_REFILL_DIRECT=1 走"真实引擎式"回填——
+          //   slab 已是 pinned host ⇒ 单次异步 H2D（去掉 channel 的冗余 H2H 腿与
+          //   每笔 event 反压），且**每步只等一次**（靠同流保序，不逐批 wait）。
+          const bool refill_direct =
+              std::getenv("FERRY_REFILL_DIRECT") != nullptr;
+          if (refill_direct) CUDA_CHECK(cudaSetDevice(devices[g]));
+          auto do_copy = [&](const char* src, size_t nb, char* dst) {
+            if (refill_direct)
+              CUDA_CHECK(
+                  cudaMemcpyAsync(dst, src, nb, cudaMemcpyHostToDevice, cs));
+            else
+              ch->submit(src, nb, dst);
+          };
           while (i0 < miss_list.size()) {
             const double pending_mb =
                 (double)(miss_list.size() - i0) * c4 / (1 << 20);
@@ -2917,27 +3054,32 @@ inline WlaMultiStats run_wla_multigpu(const std::vector<int>& devices,
                      miss_list[i0 + kk + run].block == m0.block + run)
                 ++run;
               const size_t slot0 = m0.block % sp.hot_blocks;
-              if (slot0 + run <= (size_t)sp.hot_blocks) {
-                ch->submit(ctx.slab() + wla_slab_off(sp, r, m0.layer, m0.block),
-                           run * c4,
-                           ctx.cache(g) +
-                               slot_off(r, m0.layer, m0.block));
+              // §66 诊断：FERRY_REFILL_NOMERGE=1 强制逐块提交（字节不变、笔数放大）
+              const bool nomerge =
+                  std::getenv("FERRY_REFILL_NOMERGE") != nullptr;
+              if (!nomerge && slot0 + run <= (size_t)sp.hot_blocks) {
+                do_copy(ctx.slab() + wla_slab_off(sp, r, m0.layer, m0.block),
+                        run * c4,
+                        ctx.cache(g) + slot_off(r, m0.layer, m0.block));
                 refill_bytes.fetch_add(run * c4);
                 ctx.refill_g_add(g, run * c4);
+                ++subn;  // §66：合并段 = 1 笔
               } else {
                 for (size_t q = 0; q < run; ++q) {
                   const Ref& m = miss_list[i0 + kk + q];
-                  ch->submit(ctx.slab() + wla_slab_off(sp, r, m.layer, m.block),
-                             c4,
-                             ctx.cache(g) + slot_off(r, m.layer, m.block));
+                  do_copy(ctx.slab() + wla_slab_off(sp, r, m.layer, m.block),
+                          c4,
+                          ctx.cache(g) + slot_off(r, m.layer, m.block));
                   refill_bytes.fetch_add(c4);
                   ctx.refill_g_add(g, c4);
                 }
+                subn += run;  // §66：拆分 = run 笔
               }
               refill_events.fetch_add(1);
               kk += run;
             }
-            ch->wait_last_arrival(cs);
+            if (!refill_direct) ch->wait_last_arrival(cs);  // §67：direct 靠同流保序
+            ctx.throttle_refill(g, take * c4);  // 慢链：按 PCIe 带宽限速
             CUDA_CHECK(cudaSetDevice(devices[g]));
             // vchan：本批字节若属被迁移请求 = 远端读，按链路 B 计价后串行等待
             if (ctx.is_remote(g, r))
@@ -2946,6 +3088,11 @@ inline WlaMultiStats run_wla_multigpu(const std::vector<int>& devices,
             ctx.refill_inflight_add(g, -(double)take * c4 / (1 << 20));
             i0 += take;
           }
+          // §66：本步回填段成本（真 H2D 笔数 + 段墙钟）
+          refill_submits.fetch_add(subn);
+          if (subn)
+            refill_wait_us.fetch_add(
+                (uint64_t)((ht.toc_ms() - trf0) * 1000.0));
           for (int l = 0; l < L; ++l) attn_layer(r, l);
         }
       };
@@ -2984,6 +3131,7 @@ inline WlaMultiStats run_wla_multigpu(const std::vector<int>& devices,
         }
         const double t_tick0 = ht.toc_ms() - t0;
         tick_slow = ctx.slow_mult(g, t_tick0);  // v31：卡变慢（默认恒 1.0）
+        attn_slow = ctx.gemm_on() ? 1.0 : tick_slow;
         const uint64_t rb0 = ctx.refill_g_get(g);
         size_t executed = 0;
         std::vector<int> executed_list;  // v34：真正执行过的请求（tick_end 记账）
@@ -2999,9 +3147,16 @@ inline WlaMultiStats run_wla_multigpu(const std::vector<int>& devices,
         }
         CUDA_CHECK(cudaSetDevice(devices[g]));
         // v30.1 第①步：tick 级计算成本（真实 decode 的权重读取量）。
-        // 一次读 L 遍 layer_cost_bytes_（= 每层每卡的量），总流 =
-        // L × 536MB ≈ 15GB ≈ 实测 18–28ms/step。
-        if (ctx.layer_cost_on()) {
+        // --gemm（§70）：改用真 cuBLAS GEMM —— 每层一次 [N×K]×[K×batch]，
+        //   batch = 本 tick 真正执行的请求数 ⇒ 权重读随 L 线性、与 batch 无关
+        //   （memory-bound decode 的本质），算力随 batch 线性 ⇒ 自然复现 roofline。
+        //   --slow-gpu 在该口径下换成"每层多发 rep 次"（量化到整数，见 70.2）。
+        if (ctx.gemm_on()) {
+          const int rep = std::max(1, (int)std::llround(tick_slow));
+          const int batch = (int)std::max<size_t>(executed, 1);
+          for (int l = 0; l < L; ++l)
+            ctx.run_layer_gemms(g, cs, batch, rep);
+        } else if (ctx.layer_cost_on()) {
           const size_t n4 = ctx.cost_bytes() / sizeof(uint4);
           const int loops = std::max(1, (int)llround((double)L * tick_slow));
           wla_tick_cost_kernel<<<1024, 256, 0, cs>>>(
@@ -3130,6 +3285,8 @@ inline WlaMultiStats run_wla_multigpu(const std::vector<int>& devices,
   st.est_action_flip = ctx.est_action_flip();
   st.refill_events = refill_events.load();
   st.refill_bytes = refill_bytes.load();
+  st.refill_submits = refill_submits.load();          // §66
+  st.refill_wait_ms = (double)refill_wait_us.load() / 1000.0;  // §66
   st.throughput_steps = (double)sp.num_requests / (st.makespan_ms / 1000.0);
   // p50/p99 step 时延 + 均衡度
   {
@@ -3149,6 +3306,8 @@ inline WlaMultiStats run_wla_multigpu(const std::vector<int>& devices,
     st.imbalance = std::sqrt(var / n) / mean;
   }
   ctx.snap_flush();
+  // v38：逐事件迁移日志（默认空；仅 FERRY_WLA_STEALLOG 时非空）
+  if (ctx.steal_log_on()) st.steal_events = ctx.steal_events();
   return st;
 }
 

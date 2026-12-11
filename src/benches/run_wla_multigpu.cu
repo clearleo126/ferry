@@ -49,14 +49,15 @@ void print_row(const char* name, const ferry::WlaMultiStats& st) {
   std::printf(
       "  %-9s makespan=%9.2fms steps/s=%7.1f p50=%7.3f p99=%8.3f "
       "steals=%4llu(att=%5llu) migr=%7.1fMB(%3llu reqs) refill=%7llu seg "
-      "%8.2fMB imb=%.3f ref=%llu live=%llu\n",
+      "%8.2fMB imb=%.3f ref=%llu live=%llu rfsub=%llu rfwait=%.0fms\n",
       name, st.makespan_ms, st.throughput_steps, st.p50_step_ms,
       st.p99_step_ms, (unsigned long long)st.steals,
       (unsigned long long)st.steal_attempts,
       st.migrated_bytes / 1048576.0, (unsigned long long)st.migrated_reqs,
       (unsigned long long)st.refill_events, st.refill_bytes / 1048576.0,
       st.imbalance, (unsigned long long)st.steal_refused,
-      (unsigned long long)st.live_slots);
+      (unsigned long long)st.live_slots,
+      (unsigned long long)st.refill_submits, st.refill_wait_ms);
   std::fflush(stdout);
 }
 
@@ -71,6 +72,27 @@ double mig_dup_pct(const ferry::WlaMultiStats& st) {
              ? 100.0 * (double)(st.mig_units_total - st.mig_units_distinct) /
                    (double)st.mig_units_total
              : 0.0;
+}
+
+// v38：逐事件迁移日志导出（仅 FERRY_WLA_STEALLOG=<prefix> 时调用）。
+// 文件名 = <prefix>.<mode>.csv，一行一事件，供雪崩规模分布/幂律检验使用。
+void dump_steal_events(const char* prefix, const char* mode,
+                       const ferry::WlaMultiStats& st) {
+  if (st.steal_events.empty()) return;
+  char path[512];
+  std::snprintf(path, sizeof(path), "%s.%s.csv", prefix, mode);
+  FILE* f = std::fopen(path, "w");
+  if (!f) {
+    std::fprintf(stderr, "[steallog] 无法写入 %s\n", path);
+    return;
+  }
+  std::fprintf(f, "seq,t_ms,g,v,n,bytes,xnode,home_mb\n");
+  int seq = 0;
+  for (const auto& e : st.steal_events)
+    std::fprintf(f, "%d,%.3f,%d,%d,%d,%zu,%d,%zu\n", seq++, e.t_ms, e.g, e.v,
+                 e.n, e.bytes, e.xnode, e.home_mb);
+  std::fclose(f);
+  std::printf("  => [steallog] %zu 事件 -> %s\n", st.steal_events.size(), path);
 }
 
 }  // namespace
@@ -153,6 +175,20 @@ int main(int argc, char** argv) {
   // 准入侧路由无法预见，也修不了已在 decode 的存量请求。默认关。
   char slow_s[64] = "";
   double slow_at = 0.0;
+  // --slow-link（§61）：把某卡的 host-staged 回填按 GB/s 限速，模拟 PCIe 代际差
+  // （3.0 x16 ≈ 4.0 的一半）。格式 "1:11.7"（卡号:GB/s）。默认关。
+  char slow_link_s[64] = "";
+  // --hot-scale（§63）：把某卡的 KV 热集容量乘 x（<1 = 容量更小），模拟"容量
+  // 异构"（混代际 SKU 40G/80G、MIG 实例切小）。格式 "1:0.5"（卡号:倍数）。
+  // 默认关（=1.0，历史逐位不变）。与 --slow-gpu 正交：走"容量→命中率→回填"。
+  char hot_scale_s[64] = "";
+  // --gemm（§70）：用真 cuBLAS GEMM 取代 "FMA 假算 kernel + 独立权重读 kernel"。
+  // 必要性：真实 decode 的权重 HBM 读发生在 GEMM 内部、与 MAC 重叠（roofline
+  // max(t_compute,t_bw)），旧实现是两者**串行相加** ⇒ 结构性偏差。
+  // 0（默认）= 关闭，历史口径逐位不变。
+  bool gemm = false;
+  // --gemm-k：每层 GEMM 的 K（Llama-3.1-8B hidden=4096；7B 类模型同）。
+  int gemm_k = 4096;
   // --speed-aware（v31）：容量加权窃取（每卡按自己的吞吐分公平份额）。
   // ⚠️ 2026-10-22 修正：该 flag 此前从未接入 CLI（模板断言失败导致漏改），
   // 所以 §24.4 里"容量加权无效"的结论作废，需重测。
@@ -265,6 +301,14 @@ int main(int argc, char** argv) {
       std::strncpy(slow_s, next(), sizeof(slow_s) - 1);
     } else if (std::strcmp(argv[i], "--slow-at") == 0) {
       slow_at = std::atof(next());
+    } else if (std::strcmp(argv[i], "--slow-link") == 0) {
+      std::strncpy(slow_link_s, next(), sizeof(slow_link_s) - 1);
+    } else if (std::strcmp(argv[i], "--hot-scale") == 0) {
+      std::strncpy(hot_scale_s, next(), sizeof(hot_scale_s) - 1);
+    } else if (std::strcmp(argv[i], "--gemm") == 0) {
+      gemm = std::atoi(next()) != 0;
+    } else if (std::strcmp(argv[i], "--gemm-k") == 0) {
+      gemm_k = std::atoi(next());
     } else if (std::strcmp(argv[i], "--speed-aware") == 0) {
       speed_aware = std::atoi(next()) != 0;
     } else if (std::strcmp(argv[i], "--mig-scope") == 0) {
@@ -437,6 +481,33 @@ int main(int argc, char** argv) {
     }
     slow_mult[g] = m;
   }
+  // --slow-link 解析：把某卡回填限速到 bw GB/s（模拟 PCIe3 慢链）
+  std::vector<double> refill_bw(devices.size(), 0.0);
+  if (slow_link_s[0]) {
+    int g = -1;
+    double bw = 0.0;
+    if (std::sscanf(slow_link_s, "%d:%lf", &g, &bw) != 2 || g < 0 ||
+        g >= (int)devices.size() || bw <= 0.0) {
+      std::fprintf(stderr, "--slow-link 需要 \"卡下标:GB/s\"，如 1:11.7（下标 0..%zu）\n",
+                   devices.size() - 1);
+      return 2;
+    }
+    refill_bw[g] = bw;
+  }
+  // --hot-scale 解析：把某卡 KV 热集容量乘 x（<1 = 容量更小 ⇒ 回填更多 ⇒ 变慢）
+  std::vector<double> hot_scale(devices.size(), 1.0);
+  if (hot_scale_s[0]) {
+    int g = -1;
+    double x = 1.0;
+    if (std::sscanf(hot_scale_s, "%d:%lf", &g, &x) != 2 || g < 0 ||
+        g >= (int)devices.size() || x <= 0.0) {
+      std::fprintf(stderr,
+                   "--hot-scale 需要 \"卡下标:倍数\"，如 1:0.5（下标 0..%zu）\n",
+                   devices.size() - 1);
+      return 2;
+    }
+    hot_scale[g] = x;
+  }
   std::vector<int> vchan_nodes;
   if (vchan_nodes_s[0]) {
     char nb[128];
@@ -488,7 +559,7 @@ int main(int argc, char** argv) {
       "cap=%s steal-delay=%.1fms seed=%llu own-carry=%d vchan=%.2fGB/s/%.1fms "
       "len=%s(med%d/sig%.2f) precheck=%d lock=%s mthread=%d mvcc=%d migrate=%.0fMB/s mignb=%d nodes=%s "
       "hier=%d rtax=%d lbw=%.2f lcost=%.0fMB slow=%s@%.0fms spd=%d "
-      "scope=%s tax=%s lense=%s missest=%s mprior=%.2f\n",
+      "scope=%s tax=%s lense=%s missest=%s mprior=%.2f hscale=%s gemm=%d(K=%d)\n",
       gpu_buf, arrival, skew, reqs, steps, layers, sel, hot, attn, gap,
       steal_batch, b_ref, cost_scale, mig_margin, kvmode_s, rebal_interval,
       rebal_thr, prefix_group, prefix_steps, cap_mode_s, steal_delay, seed,
@@ -498,7 +569,8 @@ int main(int argc, char** argv) {
       vchan_nodes_s[0] ? vchan_nodes_s : "per-gpu",
       (int)hier_steal, (int)remote_tax, local_bw, layer_cost_mb,
       slow_s[0] ? slow_s : "none", slow_at, (int)speed_aware, mig_scope_s,
-      tax_account_s, len_est_s, miss_est_s, miss_prior);
+      tax_account_s, len_est_s, miss_est_s, miss_prior,
+      hot_scale_s[0] ? hot_scale_s : "none", (int)gemm, gemm_k);
   std::fflush(stdout);
 
   // vchan 参数对全部模式生效（追加在 rebal 参数之后）
@@ -506,7 +578,7 @@ int main(int argc, char** argv) {
     return run_wla_multigpu(devices, sp, mode, pol, spol, skew, arrival, gap,
                             steal_batch, attn, kvmode, ri, rt, vchan_bw,
                             vchan_t0, vchan_nodes, layer_cost_mb, slow_mult,
-                            slow_at);
+                            slow_at, refill_bw, hot_scale, gemm, gemm_k);
   };
 
   // --modes：只跑指定模式子集。默认（空）= 全跑，下面的汇总行逐字不变。
@@ -534,9 +606,11 @@ int main(int argc, char** argv) {
                                     "costaware-E", "llumnix-LLX",
                                     "roundrobin-RR", "d1-one", "d2-half"};
   WlaMultiStats ms[8];
+  const char* slog_prefix = std::getenv("FERRY_WLA_STEALLOG");
   for (int m : want) {
     ms[m] = (m == 4) ? runm(4, rebal_interval, rebal_thr) : runm(m);
     print_row(kModeName[m], ms[m]);
+    if (slog_prefix) dump_steal_events(slog_prefix, kModeName[m], ms[m]);
   }
   WlaMultiStats a = ms[0], b = ms[1], c = ms[2], e = ms[3], llx = ms[4],
                rr = ms[5], d1 = ms[6], d2 = ms[7];
